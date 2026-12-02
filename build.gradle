@@ -21,5 +21,9 @@ allprojects {
 }
 
 tasks.register('clean', Delete) {
-    delete rootProject
+    // Delete generated build outputs only; never pass the Project object to delete().
+    delete rootProject.layout.buildDirectory
+    subprojects.each { subproject ->
+        delete subproject.layout.buildDirectory
+    }
 }
