@@ -57,10 +57,11 @@ public class ListActivity extends AppCompatActivity {
     }
 
     /**
-     * 只查询一次应用列表，并在后台线程执行，避免阻塞 UI。
+     * 只显示用户安装的应用，并按最后更新时间倒序排列。
      *
-     * 使用 ApplicationInfo 而不是带有 Activity 明细的 PackageInfo，
-     * 本页面只需要应用名称、包名和图标，不需要 GET_ACTIVITIES。
+     * getInstalledApplications() 用于取得轻量的 ApplicationInfo 列表；
+     * 对每个用户应用单独读取 PackageInfo.lastUpdateTime，避免一次性
+     * 通过 Binder 传输数百个完整 PackageInfo。
      */
     private void loadInstalledApplications() {
         queryExecutor.execute(() -> {
@@ -68,25 +69,47 @@ public class ListActivity extends AppCompatActivity {
                 List<ApplicationInfo> applications =
                         getPackageManager().getInstalledApplications(0);
 
-                // 拷贝一份列表交给 Adapter，避免持有系统返回的集合。
-                List<ApplicationInfo> result =
-                        new ArrayList<>(applications);
+                List<AppEntry> userApplications = new ArrayList<>();
+                PackageManager pm = getPackageManager();
+
+                for (ApplicationInfo app : applications) {
+                    // 系统应用以及系统应用的更新版本都不参与替换，因此过滤掉。
+                    int systemFlags = ApplicationInfo.FLAG_SYSTEM
+                            | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP;
+                    if ((app.flags & systemFlags) != 0) {
+                        continue;
+                    }
+
+                    long lastUpdateTime = 0L;
+                    try {
+                        lastUpdateTime = pm.getPackageInfo(app.packageName, 0)
+                                .lastUpdateTime;
+                    } catch (PackageManager.NameNotFoundException ignored) {
+                        // 查询期间应用可能刚好被卸载；保留条目并排在时间较早的位置。
+                    } catch (RuntimeException e) {
+                        Log.w(TAG, "Unable to read update time: " + app.packageName, e);
+                    }
+
+                    userApplications.add(new AppEntry(app, lastUpdateTime));
+                }
+
+                // 最近更新（通常也是最近安装）的应用排在最前面。
+                java.util.Collections.sort(userApplications,
+                        (left, right) -> Long.compare(
+                                right.lastUpdateTime, left.lastUpdateTime));
 
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) {
                         return;
                     }
 
-                    AppsAdapter adapter =
-                            new AppsAdapter(this, getPackageManager(), result);
+                    AppsAdapter adapter = new AppsAdapter(this, pm, userApplications);
                     listview_main.setAdapter(adapter);
 
-                    loading.setText("已加载 " + result.size() + " 个应用");
+                    Log.i(TAG, "Loaded user applications: " + userApplications.size());
                     listview_main.setVisibility(View.VISIBLE);
                     progressBar.setVisibility(View.GONE);
                     loading.setVisibility(View.GONE);
-
-                    Log.i(TAG, "Loaded installed applications: " + result.size());
                 });
             } catch (RuntimeException e) {
                 Log.e(TAG, "Failed to query installed applications", e);
@@ -116,17 +139,28 @@ public class ListActivity extends AppCompatActivity {
 }
 
 
+/** 应用信息及最后更新时间。 */
+class AppEntry {
+    final ApplicationInfo appInfo;
+    final long lastUpdateTime;
+
+    AppEntry(ApplicationInfo appInfo, long lastUpdateTime) {
+        this.appInfo = appInfo;
+        this.lastUpdateTime = lastUpdateTime;
+    }
+}
+
 class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
 
     private static final String TAG = "AppsAdapter";
 
-    private final List<ApplicationInfo> appInfos;
+    private final List<AppEntry> appInfos;
     private final PackageManager packageManager;
     private final Activity context;
 
     AppsAdapter(Activity context,
                 PackageManager packageManager,
-                List<ApplicationInfo> appInfos) {
+                List<AppEntry> appInfos) {
         this.context = context;
         this.packageManager = packageManager;
         this.appInfos = new ArrayList<>(appInfos);
@@ -177,15 +211,14 @@ class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
 
     @Override
     public void onBindViewHolder(@NonNull AppsViewHolder holder, int position) {
-        ApplicationInfo appInfo = appInfos.get(position);
+        ApplicationInfo appInfo = appInfos.get(position).appInfo;
 
         holder.apps_title.setText(packageManager
                 .getApplicationLabel(appInfo).toString());
         holder.apps_pkg.setText(appInfo.packageName);
         holder.itemView.setTag(appInfo);
 
-        // 只为当前屏幕需要显示的条目加载图标，避免在构造 Adapter 时
-        // 一次性解码数百个图标造成卡顿。
+        // 仅加载屏幕上需要显示的应用图标。
         try {
             Drawable icon = packageManager.getApplicationIcon(appInfo);
             holder.imageView.setImageDrawable(icon);
@@ -202,7 +235,6 @@ class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
         return appInfos.size();
     }
 }
-
 
 class AppsViewHolder extends RecyclerView.ViewHolder {
 
