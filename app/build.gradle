@@ -11,7 +11,7 @@ android {
             keyPassword System.getenv("ANDROID_KEY_PASSWORD") ?: ""
         }
     }
-    namespace 'pers.roger.placeholder'
+    namespace 'com.apkmake'
     compileSdkVersion 36
     buildToolsVersion "36.1"
 
