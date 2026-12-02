@@ -8,6 +8,8 @@ import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.graphics.drawable.Drawable;
+import android.content.res.Resources;
+import android.util.LruCache;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.LayoutInflater;
@@ -35,6 +37,7 @@ public class ListActivity extends AppCompatActivity {
     private RecyclerView listview_main;
     private ProgressBar progressBar;
     private TextView loading;
+    private AppsAdapter appsAdapter;
 
     private final ExecutorService queryExecutor =
             Executors.newSingleThreadExecutor();
@@ -90,7 +93,13 @@ public class ListActivity extends AppCompatActivity {
                         Log.w(TAG, "Unable to read update time: " + app.packageName, e);
                     }
 
-                    userApplications.add(new AppEntry(app, lastUpdateTime));
+                    String appName;
+                    try {
+                        appName = pm.getApplicationLabel(app).toString();
+                    } catch (RuntimeException e) {
+                        appName = app.packageName;
+                    }
+                    userApplications.add(new AppEntry(app, appName, lastUpdateTime));
                 }
 
                 // 最近更新（通常也是最近安装）的应用排在最前面。
@@ -103,8 +112,8 @@ public class ListActivity extends AppCompatActivity {
                         return;
                     }
 
-                    AppsAdapter adapter = new AppsAdapter(this, pm, userApplications);
-                    listview_main.setAdapter(adapter);
+                    appsAdapter = new AppsAdapter(this, pm, userApplications);
+                    listview_main.setAdapter(appsAdapter);
 
                     Log.i(TAG, "Loaded user applications: " + userApplications.size());
                     listview_main.setVisibility(View.VISIBLE);
@@ -134,6 +143,9 @@ public class ListActivity extends AppCompatActivity {
     @Override
     protected void onDestroy() {
         queryExecutor.shutdownNow();
+        if (appsAdapter != null) {
+            appsAdapter.shutdown();
+        }
         super.onDestroy();
     }
 }
@@ -142,10 +154,12 @@ public class ListActivity extends AppCompatActivity {
 /** 应用信息及最后更新时间。 */
 class AppEntry {
     final ApplicationInfo appInfo;
+    final String appName;
     final long lastUpdateTime;
 
-    AppEntry(ApplicationInfo appInfo, long lastUpdateTime) {
+    AppEntry(ApplicationInfo appInfo, String appName, long lastUpdateTime) {
         this.appInfo = appInfo;
+        this.appName = appName;
         this.lastUpdateTime = lastUpdateTime;
     }
 }
@@ -157,12 +171,17 @@ class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
     private final List<AppEntry> appInfos;
     private final PackageManager packageManager;
     private final Activity context;
+    private final Resources resources;
+    private final ExecutorService iconExecutor = Executors.newFixedThreadPool(3);
+    private final LruCache<String, Drawable.ConstantState> iconCache =
+            new LruCache<String, Drawable.ConstantState>(80);
 
     AppsAdapter(Activity context,
                 PackageManager packageManager,
                 List<AppEntry> appInfos) {
         this.context = context;
         this.packageManager = packageManager;
+        this.resources = context.getResources();
         this.appInfos = new ArrayList<>(appInfos);
     }
 
@@ -174,14 +193,14 @@ class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
 
         itemView.setOnClickListener(v -> {
             Object tag = v.getTag();
-            if (!(tag instanceof ApplicationInfo)) {
+            if (!(tag instanceof AppEntry)) {
                 return;
             }
 
-            ApplicationInfo appInfo = (ApplicationInfo) tag;
+            AppEntry entry = (AppEntry) tag;
+            ApplicationInfo appInfo = entry.appInfo;
             String packageName = appInfo.packageName;
-            String appName = packageManager
-                    .getApplicationLabel(appInfo).toString();
+            String appName = entry.appName;
 
             ClipboardManager clipboard = (ClipboardManager)
                     context.getSystemService(Context.CLIPBOARD_SERVICE);
@@ -213,21 +232,73 @@ class AppsAdapter extends RecyclerView.Adapter<AppsViewHolder> {
     public void onBindViewHolder(@NonNull AppsViewHolder holder, int position) {
         ApplicationInfo appInfo = appInfos.get(position).appInfo;
 
-        holder.apps_title.setText(packageManager
-                .getApplicationLabel(appInfo).toString());
+        AppEntry entry = appInfos.get(position);
+        holder.apps_title.setText(entry.appName);
         holder.apps_pkg.setText(appInfo.packageName);
-        holder.itemView.setTag(appInfo);
+        holder.itemView.setTag(entry);
 
-        // 仅加载屏幕上需要显示的应用图标。
-        try {
-            Drawable icon = packageManager.getApplicationIcon(appInfo);
-            holder.imageView.setImageDrawable(icon);
-        } catch (RuntimeException e) {
-            Log.w(TAG, "Unable to load icon: " + appInfo.packageName, e);
-            holder.imageView.setImageDrawable(
-                    packageManager.getDefaultActivityIcon()
-            );
+        // 先显示默认图标；真实图标在后台线程加载，避免阻塞主线程。
+        holder.imageView.setTag(appInfo.packageName);
+        holder.imageView.setImageDrawable(packageManager.getDefaultActivityIcon());
+
+        Drawable cachedIcon = getCachedIcon(appInfo.packageName);
+        if (cachedIcon != null) {
+            holder.imageView.setImageDrawable(cachedIcon);
+            return;
         }
+
+        final String packageName = appInfo.packageName;
+        iconExecutor.execute(() -> {
+            Drawable loadedIcon = null;
+            try {
+                loadedIcon = packageManager.getApplicationIcon(appInfo);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "Unable to load icon: " + packageName, e);
+            }
+
+            if (loadedIcon == null) {
+                return;
+            }
+
+            Drawable.ConstantState state = loadedIcon.getConstantState();
+            if (state != null) {
+                synchronized (iconCache) {
+                    iconCache.put(packageName, state);
+                }
+            }
+
+            final Drawable result = state != null
+                    ? state.newDrawable(resources)
+                    : loadedIcon;
+
+            if (!context.isFinishing() && !context.isDestroyed()) {
+                holder.imageView.post(() -> {
+                    Object currentTag = holder.imageView.getTag();
+                    if (packageName.equals(currentTag)) {
+                        holder.imageView.setImageDrawable(result);
+                    }
+                });
+            }
+        });
+    }
+
+    private Drawable getCachedIcon(String packageName) {
+        synchronized (iconCache) {
+            Drawable.ConstantState state = iconCache.get(packageName);
+            return state == null ? null : state.newDrawable(resources);
+        }
+    }
+
+    @Override
+    public void onViewRecycled(@NonNull AppsViewHolder holder) {
+        holder.imageView.setTag(null);
+        holder.imageView.setImageDrawable(null);
+        super.onViewRecycled(holder);
+    }
+
+    void shutdown() {
+        iconExecutor.shutdownNow();
+        iconCache.evictAll();
     }
 
     @Override
