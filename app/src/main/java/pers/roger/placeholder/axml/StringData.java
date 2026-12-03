@@ -24,7 +24,7 @@ public class StringData {
                 "platformBuildVersionName",
                 "manifest",
                 pak,
-                "place-holder",
+                "1.0",
                 "11",
                 "30",
                 "uses-sdk",
